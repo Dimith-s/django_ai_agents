@@ -1,6 +1,6 @@
 from .gemini_client import Anthropic
 from django.conf import settings
-from .tools import get_order_details,get_refund_history,check_delivery_status
+from .tools import get_order_details,get_refund_history,check_delivery_status,get_customer_risk_profile
 from .models import Conversation,Message,AgentLog
 
 
@@ -53,7 +53,30 @@ Important rules:
 - Always give a specific reason for your decision
 - Keep your response concise and professional
 """
+RISK_SYSTEM_PROMPT = """
+You are a fraud risk analyst at CoolBreeze AC.
+A support manager has sent you a customer profile for risk assessment.
 
+Your job:
+- Analyse the customer's order and refund patterns
+- Identify suspicious behaviour
+- Return a clear risk verdict
+
+Risk levels:
+- LOW — genuine customer, normal behaviour
+- MEDIUM — some suspicious signals, proceed with caution
+- HIGH — clear fraud pattern, recommend denial
+
+Your response format:
+- Risk Level: LOW / MEDIUM / HIGH
+- Key Signals: what you found suspicious or genuine
+- Recommendation: what manager should do
+
+Important:
+- Be objective — base verdict on data only
+- One bad refund does not make someone fraudulent
+- Look for patterns — not isolated incidents
+"""
 
 SUPPORT_TOOLS = [
     {
@@ -120,8 +143,40 @@ SUPPORT_TOOLS = [
     },
 
 ]
+MANAGER_TOOLS = [
+    {
+        "name": "assess_fraud_risk",
+        "description": "Consult the risk agent to assess fraud risk for a customer. Use this when refund request looks suspicious or customer has multiple refund requests. Pass the user_id to get a risk verdict.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "user_id": {
+                    "type": "integer",
+                    "description": "The user ID to assess fraud risk for"
+                }
+            },
+            "required": ["user_id"]
+        }
+    }
+]
+RISK_TOOLS = [
+    {
+        "name": "get_customer_risk_profile",
+        "description": "Get complete risk profile for a customer including order history, refund patterns and ratio. Use this to assess fraud risk.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "user_id": {
+                    "type": "integer",
+                    "description": "The user ID to assess risk for"
+                }
+            },
+            "required": ["user_id"]
+        }
+    }
+]
 
-def execute_tool(tool_name, tool_input):
+def execute_tool(tool_name, tool_input,conversation_id=None):
     if tool_name == "get_order_details":
         return get_order_details(tool_input["order_id"])
     
@@ -134,9 +189,20 @@ def execute_tool(tool_name, tool_input):
     if tool_name == 'escalate_to_manager':
         case_summary = tool_input['case_summary']
         print('escalating to the manager-->',case_summary)
-        decision=run_manager_agent(case_summary)
+        decision=run_manager_agent(case_summary,conversation_id)
         print('decision',decision)
         return decision
+
+    if tool_name == 'assess_fraud_risk':
+        user_id = tool_input['user_id']
+        print("Consulting risk agent for user==>", user_id)
+        verdict = run_risk_agent(user_id,conversation_id)
+        print("risk verdict==>", verdict)
+        return verdict
+
+    if tool_name == 'get_customer_risk_profile':
+        return get_customer_risk_profile(tool_input['user_id'])
+
 #agent loop
 def run_support_agent(user_message,conversation_id,order_id,user_id):
     conv = Conversation.objects.get(id=conversation_id)
@@ -167,7 +233,11 @@ def run_support_agent(user_message,conversation_id,order_id,user_id):
                 if block.type == 'tool_use':
                     print('tool call',block.name)
                     print('tool input',block.input)
-                    result = execute_tool(block.name,block.input)
+
+                    AgentLog.objects.create(conversation=conv, event_type="tool_call", message=f"Calling tool {block.name} with {block.input}")
+                    result = execute_tool(block.name,block.input,conversation_id)
+                    AgentLog.objects.create(conversation=conv, event_type="tool_result", message=f"{block.name} returned: {str(result)[:200]}")
+
                     print('tool result',result)
                     tool_result.append({
                         'type':'tool_result',
@@ -184,9 +254,12 @@ def run_support_agent(user_message,conversation_id,order_id,user_id):
                 'content': tool_result
             })
         else:
+            AgentLog.objects.create(conversation=conv, event_type="final", message=response.content[0].text)
             return response.content[0].text
 
-def run_manager_agent(case_summary):
+def run_manager_agent(case_summary,conversation_id):
+    conv = Conversation.objects.get(id=conversation_id)
+    AgentLog.objects.create(conversation=conv, event_type="manager", message=f"Case received for review: {case_summary[:200]}")
     manager_messages =[
         {
             'role':'user',
@@ -199,14 +272,15 @@ def run_manager_agent(case_summary):
             model=anthropic_model,
             max_tokens=1024,
             system = MANAGER_SYSTEM_PROMPT ,
-            tools=SUPPORT_TOOLS,
+            tools=MANAGER_TOOLS,
             messages =manager_messages,
         )
         if response.stop_reason == 'tool_use':
             tool_result =[]
             for block in response.content:
                 if block.type == 'tool_use':
-                    result = execute_tool(block.name,block.input)
+                    AgentLog.objects.create(conversation=conv, event_type="manager", message="Consulting risk agent for fraud assessment...")
+                    result = execute_tool(block.name,block.input,conversation_id)
                     tool_result.append({
                         'type':'tool_result',
                         'tool_use_id':block.id,
@@ -221,4 +295,45 @@ def run_manager_agent(case_summary):
                 'content': tool_result
             })
         else:
-            return response.content[0].text
+            decision = response.content[0].text
+            AgentLog.objects.create(conversation=conv, event_type="manager", message=f"Decision: {decision[:200]}")
+            return decision
+
+def run_risk_agent(user_id,conversation_id):
+    conv = Conversation.objects.get(id=conversation_id)
+    AgentLog.objects.create(conversation=conv, event_type="risk", message=f"Starting fraud assessment for user {user_id}")
+    risk_messages = [
+        {"role": "user", "content": f"Please assess the fraud risk for user ID {user_id}. User your tool to get their profile and return a verdict."}
+    ]
+    while True:
+
+        response = client.messages.create(
+            model=anthropic_model,
+            max_tokens=1024,
+            system = RISK_SYSTEM_PROMPT,
+            tools=RISK_TOOLS,
+            messages =risk_messages,
+        )
+        if response.stop_reason == 'tool_use':
+            tool_result =[]
+            for block in response.content:
+                if block.type == 'tool_use':
+                    AgentLog.objects.create(conversation=conv, event_type="risk", message=f"Calling {block.name} to get customer risk profile...")
+                    result = execute_tool(block.name,block.input,conversation_id)
+                    tool_result.append({
+                        'type':'tool_result',
+                        'tool_use_id':block.id,
+                        'content':str(result)
+                    })
+            risk_messages.append({
+                'role': 'assistant',
+                'content': response.content
+            })
+            risk_messages.append({
+                'role': 'user',
+                'content': tool_result
+            })
+        else:
+            verdict = response.content[0].text
+            AgentLog.objects.create(conversation=conv, event_type="risk", message=f"Verdict: {verdict[:200]}")
+            return verdict
