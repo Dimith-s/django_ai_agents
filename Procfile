@@ -1,1 +1,1 @@
-web: gunicorn dj_ai_employee.wsgi
+web: gunicorn ai_employee.wsgi:application
